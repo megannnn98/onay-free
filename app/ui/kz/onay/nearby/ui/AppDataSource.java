@@ -29,6 +29,7 @@ import kz.onay.nearby.logic.RouteNames;
 import kz.onay.nearby.logic.StopNames;
 import kz.onay.nearby.logic.StopPoint;
 import kz.onay.nearby.logic.VehiclePosition;
+import kz.onay.nearby.logic.VehiclesInRadius;
 
 /**
  * Stops from the app's own Room database (kept up to date by the app) and routes from the app's own gRPC channel.
@@ -52,6 +53,8 @@ final class AppDataSource implements NearbyDataSource {
 
     private static final String TAG = "NearbyStop";
     private static final long RPC_DEADLINE_SECONDS = 10;
+    /** A route that failed to load is not asked again for this long, so polling never retries it every tick. */
+    private static final long ROUTE_RETRY_MS = 60_000L;
 
     private final RouteDatabase db;
     private final ManagedChannel channel;
@@ -63,7 +66,9 @@ final class AppDataSource implements NearbyDataSource {
     private final Map<Long, List<RouteLine>> routeLines = new ConcurrentHashMap<>();
     private final Map<String, String> directionLabels = new ConcurrentHashMap<>();
     private volatile List<StopPoint> stops = Collections.emptyList();
+    private final Map<Long, Long> routeFailedAt = new ConcurrentHashMap<>();
     private volatile int failedRoutes;
+    private volatile int failedStops;
 
     private AppDataSource(RouteDatabase db, ManagedChannel channel, GrpcHeaderClientInterceptor interceptor) {
         this.db = db;
@@ -190,6 +195,59 @@ final class AppDataSource implements NearbyDataSource {
     @Override
     public int getFailedRouteCount() {
         return failedRoutes;
+    }
+
+    @Override
+    public List<Long> loadRouteIdsForStops(Collection<Long> stopIds) throws Exception {
+        boolean tokenApplied = false;
+        int failed = 0;
+        for (Long id : stopIds) {
+            if (routeIdsByStop.containsKey(id)) {
+                continue;
+            }
+            if (!tokenApplied) {
+                applyAccountToken(); // throws Unavailable(loginRequired) when signed out
+                tokenApplied = true;
+            }
+            try {
+                routeIdsByStop.put(id, fetchStopRoutes(id));
+            } catch (Exception e) {
+                failed++;
+                Log.w(TAG, "routes of stop " + id + " not listed: " + e);
+            }
+        }
+        failedStops = failed;
+        List<Long> ids = VehiclesInRadius.routeIdsOfStops(stopIds, routeIdsByStop);
+        Log.i(TAG, stopIds.size() + " stops around: " + ids.size() + " routes, " + failed + " stops failed");
+        return ids;
+    }
+
+    @Override
+    public int getFailedStopCount() {
+        return failedStops;
+    }
+
+    @Override
+    public void loadRouteInfos(Collection<Long> routeIds) throws Exception {
+        boolean tokenApplied = false;
+        long now = System.currentTimeMillis();
+        for (Long id : routeIds) {
+            Long failedAt = routeFailedAt.get(id);
+            if (routeInfos.containsKey(id) || (failedAt != null && now - failedAt < ROUTE_RETRY_MS)) {
+                continue;
+            }
+            if (!tokenApplied) {
+                applyAccountToken();
+                tokenApplied = true;
+            }
+            try {
+                fetchRoute(id);
+                routeFailedAt.remove(id);
+            } catch (Exception e) {
+                routeFailedAt.put(id, now);
+                Log.w(TAG, "route " + id + " not loaded: " + e);
+            }
+        }
     }
 
     /** StopService.Get: the ids of the routes the server links to the stop. */

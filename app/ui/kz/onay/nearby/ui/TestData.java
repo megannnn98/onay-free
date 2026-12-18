@@ -140,6 +140,24 @@ final class TestData implements NearbyDataSource {
         return 0;
     }
 
+    @Override
+    public List<Long> loadRouteIdsForStops(Collection<Long> stopIds) {
+        java.util.Map<Long, Collection<Long>> byStop = new java.util.HashMap<>();
+        for (Long id : stopIds) {
+            byStop.put(id, getRouteIdsAtStop(id));
+        }
+        return kz.onay.nearby.logic.VehiclesInRadius.routeIdsOfStops(stopIds, byStop);
+    }
+
+    @Override
+    public int getFailedStopCount() {
+        return 0;
+    }
+
+    @Override
+    public void loadRouteInfos(Collection<Long> routeIds) {
+    }
+
     /** Test-only: one pretend vehicle at the middle of every line, heading along its segment. */
     @Override
     public List<VehiclePosition> loadVehicles(Collection<Long> routeIds) {

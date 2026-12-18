@@ -45,6 +45,8 @@ import com.google.android.gms.maps.GoogleMap;
 import com.google.android.gms.maps.MapView;
 import com.google.android.gms.maps.model.BitmapDescriptor;
 import com.google.android.gms.maps.model.BitmapDescriptorFactory;
+import com.google.android.gms.maps.model.Circle;
+import com.google.android.gms.maps.model.CircleOptions;
 import com.google.android.gms.maps.model.LatLng;
 import com.google.android.gms.maps.model.LatLngBounds;
 import com.google.android.gms.maps.model.Marker;
@@ -54,11 +56,13 @@ import com.google.android.gms.maps.model.PolylineOptions;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import kz.onay.nearby.logic.AgeText;
@@ -79,6 +83,7 @@ import kz.onay.nearby.logic.StopPoint;
 import kz.onay.nearby.logic.VehicleFilter;
 import kz.onay.nearby.logic.VehicleInfoText;
 import kz.onay.nearby.logic.VehiclePosition;
+import kz.onay.nearby.logic.VehiclesInRadius;
 import kz.onay.ui.routes2.shared.MyLocationRequestHelper;
 
 /**
@@ -117,6 +122,14 @@ public class NearbyStopFragment extends Fragment {
     private static final long LOCATION_POLL_MS = 400L;
     private static final long MAX_FIX_AGE_MS = 120_000L;
     private static final int SHARED_CORRIDOR_COLOR = 0xFF7C3AED;
+    private static final double[] RADIUS_CHOICES_METERS = {300.0, 500.0, 1000.0};
+    private static final double DEFAULT_RADIUS_METERS = 500.0;
+    /** Routes of stops a little outside the circle still run through it, so their stops are asked too. */
+    private static final double RADIUS_ROUTE_MARGIN_METERS = 300.0;
+    private static final int RADIUS_STOP_LIMIT = 60;
+    /** Route names are loaded a few per poll, so the first vehicles appear without waiting for all of them. */
+    private static final int RADIUS_ROUTE_INFOS_PER_TICK = 6;
+    private static final double METERS_PER_DEGREE_LAT = 111_320.0;
     private static final int ROUTE_LINE_DP = 4;
     private static final int[] PALETTE = {
         0xFF1565C0, 0xFFC62828, 0xFF2E7D32, 0xFFEF6C00, 0xFF6A1B9A, 0xFF00838F, 0xFFAD1457, 0xFF4E342E,
@@ -198,6 +211,17 @@ public class NearbyStopFragment extends Fragment {
     private Marker raisedVehicle;
     private long snapshotReferenceSec;
 
+    private Button radiusButton;
+    private boolean radiusMode;
+    private double radiusMeters = DEFAULT_RADIUS_METERS;
+    private double[] radiusCenter;
+    private List<Long> radiusRouteIds = Collections.emptyList();
+    private Circle radiusCircle;
+    private boolean radiusPolling;
+    private boolean radiusRequestInFlight;
+    private int radiusRequestGeneration;
+    private int radiusSearchId;
+
     private StopPoint selectedStop;
     private double selectedDistance = -1;
     private List<StopMatch> candidates = Collections.emptyList();
@@ -209,12 +233,14 @@ public class NearbyStopFragment extends Fragment {
         final Marker marker;
         final long routeId;
         final int bucket;
+        final String label;
         int stack;
 
-        VehicleMarker(Marker marker, long routeId, int bucket, int stack) {
+        VehicleMarker(Marker marker, long routeId, int bucket, String label, int stack) {
             this.marker = marker;
             this.routeId = routeId;
             this.bucket = bucket;
+            this.label = label;
             this.stack = stack;
         }
     }
@@ -298,6 +324,13 @@ public class NearbyStopFragment extends Fragment {
         styleChangeStopButton(false);
         stopRow.addView(changeStopButton, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)));
+        radiusButton = new Button(c);
+        radiusButton.setOnClickListener(v -> toggleRadiusMode());
+        styleRadiusButton();
+        LinearLayout.LayoutParams radiusLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
+        radiusLp.leftMargin = dp(8);
+        stopRow.addView(radiusButton, radiusLp);
         altScroll = new HorizontalScrollView(c);
         altScroll.setHorizontalScrollBarEnabled(false);
         altRow = new LinearLayout(c);
@@ -445,6 +478,7 @@ public class NearbyStopFragment extends Fragment {
         final int gen = generation;
         locationNote = null;
         leavePickState();
+        leaveRadiusState();
         clearCandidates();
         showStatus("Ищем ближайшую остановку…", null, null);
         if (testMode) {
@@ -672,9 +706,18 @@ public class NearbyStopFragment extends Fragment {
 
     /** Moves the "you are here" marker, refreshes the distance to the selected stop and centres the camera. */
     private void onMyLocation(double lat, double lng) {
-        cameraAuto = false; // the user asked to see themselves: layout changes must not undo it
         setMyLocationBusy(false);
         userLoc = new double[] {lat, lng};
+        if (selectedStop != null) {
+            selectedDistance = Haversine.distanceMeters(lat, lng, selectedStop.getLat(), selectedStop.getLng());
+        }
+        if (radiusMode) {
+            radiusCenter = userLoc.clone(); // the circle follows the user: search again around the new spot
+            cameraAuto = true;
+            restartRadius();
+            return;
+        }
+        cameraAuto = false; // the user asked to see themselves: layout changes must not undo it
         LatLng at = new LatLng(lat, lng);
         if (map != null) {
             if (userMarker != null) {
@@ -817,6 +860,7 @@ public class NearbyStopFragment extends Fragment {
 
     /** Shows the stop at once and loads its routes in the background. */
     private void showStop(StopPoint stop, double distanceMeters) {
+        leaveRadiusState();
         stopVehiclePolling();
         clearVehicles();
         cameraAuto = true;
@@ -846,6 +890,9 @@ public class NearbyStopFragment extends Fragment {
     }
 
     private void updateSubtitleNote() {
+        if (radiusMode) {
+            return; // the radius search writes its own subtitle
+        }
         StringBuilder sub = new StringBuilder();
         if (selectedDistance >= 0) {
             sub.append(String.format(Locale.US, "%d м от вас", Math.round(selectedDistance)));
@@ -889,7 +936,7 @@ public class NearbyStopFragment extends Fragment {
         if (same && pickMode) {
             routesLoadSkipped = true; // the answer arrived while the user was choosing a stop: load again on cancel
         }
-        return same && !pickMode;
+        return same && !pickMode && !radiusMode;
     }
 
     private void onRoutesLoaded(StopPoint stop, List<RouteAtStop> loadedRoutes, List<RouteCorridors.Part> parts) {
@@ -1076,6 +1123,10 @@ public class NearbyStopFragment extends Fragment {
     }
 
     private void updateDirectionText() {
+        if (radiusMode) {
+            updateRadiusDirectionText();
+            return;
+        }
         Long id = highlight.getSelectedRouteId();
         if (id == null) {
             directionView.setText(routes.isEmpty() ? "" : "Нажмите на номер, чтобы выделить маршрут");
@@ -1142,6 +1193,9 @@ public class NearbyStopFragment extends Fragment {
         });
         if (pickMode) {
             showPickMarkers();
+        } else if (radiusMode) {
+            drawRadius();
+            refreshHighlight(false);
         } else if (selectedStop != null) {
             drawStop();
             refreshHighlight(false);
@@ -1222,6 +1276,10 @@ public class NearbyStopFragment extends Fragment {
     }
 
     private void fitCamera(@Nullable Long routeId) {
+        if (radiusMode) {
+            fitRadius();
+            return;
+        }
         if (map == null || selectedStop == null) {
             return;
         }
@@ -1282,6 +1340,10 @@ public class NearbyStopFragment extends Fragment {
     // ---------- vehicles in real time ----------
 
     private void startVehiclePolling() {
+        if (radiusMode) {
+            startRadiusPolling();
+            return;
+        }
         if (vehiclePolling || routes.isEmpty() || data == null || mapView == null) {
             return;
         }
@@ -1291,6 +1353,7 @@ public class NearbyStopFragment extends Fragment {
     }
 
     private void stopVehiclePolling() {
+        stopRadiusPolling();
         vehiclePolling = false;
         vehicleRequestGeneration++;
         vehicleRequestInFlight = false;
@@ -1404,7 +1467,7 @@ public class NearbyStopFragment extends Fragment {
             LatLng at = new LatLng(p.getLat(), p.getLng());
             float[] anchor = stackAnchor(stacks[i]);
             VehicleMarker vm = vehicleMarkers.get(p.getDeviceId());
-            if (vm != null && vm.bucket == bucket && vm.routeId == p.getRouteId()) {
+            if (vm != null && vm.bucket == bucket && vm.routeId == p.getRouteId() && name.equals(vm.label)) {
                 vm.marker.setPosition(at);
                 if (vm.stack != stacks[i]) {
                     vm.marker.setAnchor(anchor[0], anchor[1]);
@@ -1419,7 +1482,7 @@ public class NearbyStopFragment extends Fragment {
                     .icon(vehicleIcon(name, colorOf(p.getRouteId()), bucket)).anchor(anchor[0], anchor[1]).flat(false)
                     .alpha(highlight.alphaFor(p.getRouteId()))
                     .zIndex(highlight.isSelected(p.getRouteId()) ? 8f : 7f));
-            vehicleMarkers.put(p.getDeviceId(), new VehicleMarker(m, p.getRouteId(), bucket, stacks[i]));
+            vehicleMarkers.put(p.getDeviceId(), new VehicleMarker(m, p.getRouteId(), bucket, name, stacks[i]));
         }
     }
 
@@ -1559,6 +1622,410 @@ public class NearbyStopFragment extends Fragment {
         return bmp;
     }
 
+    // ---------- vehicles around the user, whatever stop or route ----------
+
+    private void toggleRadiusMode() {
+        if (radiusMode) {
+            exitRadiusMode();
+        } else {
+            enterRadiusMode();
+        }
+    }
+
+    /** Shows every vehicle within the radius around the user, not only those of the selected stop's routes. */
+    private void enterRadiusMode() {
+        if (data == null || allStops.isEmpty() || mapView == null) {
+            return;
+        }
+        if (userLoc == null) {
+            Toast.makeText(requireContext(), "Сначала нужно определить ваше местоположение", Toast.LENGTH_SHORT).show();
+            onMyLocationClicked();
+            return;
+        }
+        if (pickMode) {
+            leavePickState();
+        }
+        stopVehiclePolling(); // the stop's own polling must not draw its vehicles over the circle
+        radiusMode = true;
+        radiusCenter = userLoc.clone();
+        cameraAuto = true;
+        titleView.setText("Транспорт рядом");
+        styleRadiusButton();
+        restartRadius();
+    }
+
+    /** Back to the stop that was shown before, or a fresh search when there was none. */
+    private void exitRadiusMode() {
+        leaveRadiusState();
+        if (selectedStop != null) {
+            showStop(selectedStop, selectedDistance);
+        } else {
+            start();
+        }
+    }
+
+    /** Ends the radius search without choosing what comes next. Does nothing outside it. */
+    private void leaveRadiusState() {
+        if (!radiusMode) {
+            return;
+        }
+        radiusMode = false;
+        radiusSearchId++;
+        stopRadiusPolling();
+        if (radiusCircle != null) {
+            radiusCircle.remove();
+            radiusCircle = null;
+        }
+        radiusRouteIds = Collections.emptyList();
+        clearVehicles();
+        routes = Collections.emptyList();
+        colorIndex.clear();
+        highlight.clear();
+        altRow.removeAllViews();
+        altScroll.setVisibility(View.GONE);
+        styleRadiusButton();
+    }
+
+    private void setRadius(double meters) {
+        if (!radiusMode || meters == radiusMeters) {
+            return;
+        }
+        radiusMeters = meters;
+        cameraAuto = true;
+        restartRadius();
+    }
+
+    /** New centre or radius: drops what was shown and asks for the routes around the circle again. */
+    private void restartRadius() {
+        stopRadiusPolling();
+        statusBar.setVisibility(View.GONE);
+        clearVehicles();
+        routes = new ArrayList<>();
+        overviewParts = Collections.emptyList();
+        colorIndex.clear();
+        highlight.clear();
+        buildChips();
+        refreshHighlight(false);
+        buildRadiusChoices();
+        updateRadiusSubtitle("ищем маршруты вокруг…");
+        drawRadius();
+        loadRadiusRoutes();
+    }
+
+    private void buildRadiusChoices() {
+        altRow.removeAllViews();
+        Context c = requireContext();
+        for (double r : RADIUS_CHOICES_METERS) {
+            Button b = new Button(c);
+            styleSecondaryButton(b);
+            b.setText(radiusLabel(r));
+            if (r == radiusMeters) {
+                GradientDrawable bg = new GradientDrawable();
+                bg.setCornerRadius(dp(20));
+                bg.setColor(PALETTE[0]);
+                b.setBackground(bg);
+                b.setTextColor(Color.WHITE);
+            }
+            final double chosen = r;
+            b.setOnClickListener(v -> setRadius(chosen));
+            altRow.addView(b);
+        }
+        altScroll.setVisibility(View.VISIBLE);
+    }
+
+    private static String radiusLabel(double meters) {
+        return meters >= 1000.0 && meters % 1000.0 == 0.0
+                ? Math.round(meters / 1000.0) + " км"
+                : Math.round(meters) + " м";
+    }
+
+    private void updateRadiusSubtitle(String tail) {
+        subtitleView.setText("в радиусе " + radiusLabel(radiusMeters) + " от вас · " + tail);
+    }
+
+    private void updateRadiusDirectionText() {
+        Long id = highlight.getSelectedRouteId();
+        if (id == null) {
+            directionView.setText(routes.isEmpty() ? "" : "Нажмите на номер, чтобы выделить его транспорт");
+            return;
+        }
+        int n = 0;
+        for (VehiclePosition v : shownVehicles) {
+            if (v.getRouteId() == id) {
+                n++;
+            }
+        }
+        directionView.setText("Маршрут " + routeName(id) + ": в радиусе " + n);
+    }
+
+    private void drawRadius() {
+        if (map == null || !radiusMode || radiusCenter == null) {
+            return;
+        }
+        map.setOnCameraIdleListener(null);
+        map.clear();
+        forgetMapObjects();
+        radiusCircle = map.addCircle(new CircleOptions()
+                .center(new LatLng(radiusCenter[0], radiusCenter[1]))
+                .radius(radiusMeters)
+                .strokeColor(PALETTE[0])
+                .strokeWidth(dp(2))
+                .fillColor(withAlpha(PALETTE[0], 0.08f))
+                .zIndex(0.5f));
+        addUserMarker();
+        renderVehicles(shownVehicles);
+        if (cameraAuto) {
+            fitRadius();
+        }
+    }
+
+    private void fitRadius() {
+        if (map == null || radiusCenter == null) {
+            return;
+        }
+        double dLat = radiusMeters / METERS_PER_DEGREE_LAT;
+        double dLng = dLat / Math.max(0.01, Math.cos(Math.toRadians(radiusCenter[0])));
+        // 'var': the compile-only classpath has no InnerClasses attribute, so LatLngBounds.Builder cannot be named
+        var b = LatLngBounds.builder();
+        b.include(new LatLng(radiusCenter[0] - dLat, radiusCenter[1] - dLng));
+        b.include(new LatLng(radiusCenter[0] + dLat, radiusCenter[1] + dLng));
+        moveTo(CameraUpdateFactory.newLatLngBounds(b.build(), dp(16)), true);
+    }
+
+    /** The server answers positions per route: first the routes of the stops in and around the circle. */
+    private void loadRadiusRoutes() {
+        final int gen = generation;
+        final int search = ++radiusSearchId;
+        final double lat = radiusCenter[0];
+        final double lng = radiusCenter[1];
+        final double stopRadius = radiusMeters + RADIUS_ROUTE_MARGIN_METERS;
+        final List<StopPoint> stops = allStops;
+        final NearbyDataSource src = data;
+        radiusRouteIds = Collections.emptyList();
+        executor.execute(() -> {
+            try {
+                List<StopMatch> near = NearestStopFinder.findNearby(stops, lat, lng, stopRadius, RADIUS_STOP_LIMIT);
+                List<Long> stopIds = new ArrayList<>();
+                for (StopMatch m : near) {
+                    stopIds.add(m.getStop().getId());
+                }
+                List<Long> ids = src.loadRouteIdsForStops(stopIds);
+                int failed = src.getFailedStopCount();
+                post(gen, () -> onRadiusRoutesLoaded(search, stopIds.size(), ids, failed));
+            } catch (Exception e) {
+                Log.e(TAG, "routes around the user not loaded", e);
+                final boolean login = e instanceof AppDataSource.Unavailable && ((AppDataSource.Unavailable) e).loginRequired;
+                post(gen, () -> onRadiusRoutesFailed(search, login));
+            }
+        });
+    }
+
+    private void onRadiusRoutesLoaded(int search, int stopCount, List<Long> ids, int failedStops) {
+        if (!radiusMode || search != radiusSearchId) {
+            return;
+        }
+        radiusRouteIds = ids;
+        if (stopCount == 0) {
+            updateRadiusSubtitle("остановок рядом нет");
+            vehicleNote.setText("Вокруг нет остановок, поэтому и маршрутов не нашлось");
+            return;
+        }
+        if (ids.isEmpty()) {
+            updateRadiusSubtitle("маршрутов нет");
+            if (failedStops > 0) {
+                showStatus("Не удалось загрузить маршруты вокруг", "Повторить", this::restartRadius);
+            }
+            return;
+        }
+        String tail = "маршрутов вокруг: " + ids.size();
+        updateRadiusSubtitle(failedStops > 0 ? tail + " (остановок не загрузилось: " + failedStops + ")" : tail);
+        vehicleNote.setText("Ищем транспорт…");
+        if (isResumed()) {
+            startRadiusPolling();
+        }
+    }
+
+    private void onRadiusRoutesFailed(int search, boolean loginRequired) {
+        if (!radiusMode || search != radiusSearchId) {
+            return;
+        }
+        updateRadiusSubtitle("маршруты не загрузились");
+        showStatus(loginRequired ? "Войдите в приложение, чтобы видеть транспорт"
+                : "Не удалось загрузить маршруты вокруг", "Повторить", this::restartRadius);
+    }
+
+    private void startRadiusPolling() {
+        if (radiusPolling || !radiusMode || radiusRouteIds.isEmpty() || data == null || mapView == null) {
+            return;
+        }
+        radiusPolling = true;
+        vehicleFailures = 0;
+        handler.post(radiusTick);
+    }
+
+    private void stopRadiusPolling() {
+        radiusPolling = false;
+        radiusRequestGeneration++;
+        radiusRequestInFlight = false;
+        handler.removeCallbacks(radiusTick);
+    }
+
+    private final Runnable radiusTick = new Runnable() {
+        @Override
+        public void run() {
+            if (!radiusPolling) {
+                return;
+            }
+            fetchRadiusVehicles();
+            handler.postDelayed(this, VEHICLE_POLL_MS);
+        }
+    };
+
+    private void fetchRadiusVehicles() {
+        if (radiusRequestInFlight || !radiusMode || radiusCenter == null || vehicleExecutor == null) {
+            return;
+        }
+        radiusRequestInFlight = true;
+        final int gen = generation;
+        final int request = radiusRequestGeneration;
+        final int search = radiusSearchId;
+        final double lat = radiusCenter[0];
+        final double lng = radiusCenter[1];
+        final double radius = radiusMeters;
+        final List<Long> ids = new ArrayList<>(radiusRouteIds);
+        final NearbyDataSource src = data;
+        vehicleExecutor.execute(() -> {
+            List<VehiclePosition> inside;
+            List<RouteAtStop> insideRoutes;
+            long reference;
+            try {
+                List<VehiclePosition> all = src.loadVehicles(ids);
+                reference = VehicleFilter.referenceSec(all, System.currentTimeMillis() / 1000);
+                inside = VehiclesInRadius.select(all, lat, lng, radius, reference, VEHICLE_MAX_AGE_SEC);
+                loadMissingRouteInfos(src, inside);
+                inside = VehiclesInRadius.supportedOnly(inside, src.getRoutes());
+                insideRoutes = VehiclesInRadius.routesOf(inside, src.getRoutes());
+            } catch (Exception e) {
+                Log.w(TAG, "vehicles around the user not loaded: " + e);
+                inside = null;
+                insideRoutes = null;
+                reference = 0L;
+            }
+            final List<VehiclePosition> result = inside;
+            final List<RouteAtStop> resultRoutes = insideRoutes;
+            final long ref = reference;
+            handler.post(() -> {
+                if (request != radiusRequestGeneration) {
+                    return;
+                }
+                radiusRequestInFlight = false;
+                if (gen != generation || mapView == null || !radiusPolling || search != radiusSearchId) {
+                    return;
+                }
+                if (result == null) {
+                    vehicleFailures++;
+                    if (vehicleFailures >= VEHICLE_FAILURES_BEFORE_NOTE) {
+                        vehicleNote.setText("Нет связи: показаны последние известные позиции, они могут устареть");
+                    }
+                    return;
+                }
+                vehicleFailures = 0;
+                applyRadiusVehicles(result, resultRoutes, ref);
+            });
+        });
+    }
+
+    /** Worker thread: route numbers for vehicles of routes not loaded yet, a few per poll. */
+    private static void loadMissingRouteInfos(NearbyDataSource src, List<VehiclePosition> vehicles) {
+        Set<Long> known = new HashSet<>();
+        for (RouteInfo r : src.getRoutes()) {
+            known.add(r.getId());
+        }
+        Set<Long> missing = new java.util.LinkedHashSet<>();
+        for (VehiclePosition p : vehicles) {
+            if (missing.size() >= RADIUS_ROUTE_INFOS_PER_TICK) {
+                break;
+            }
+            if (!known.contains(p.getRouteId())) {
+                missing.add(p.getRouteId());
+            }
+        }
+        if (missing.isEmpty()) {
+            return;
+        }
+        try {
+            src.loadRouteInfos(missing);
+        } catch (Exception e) {
+            Log.w(TAG, "route numbers not loaded: " + e);
+        }
+    }
+
+    private void applyRadiusVehicles(List<VehiclePosition> inside, List<RouteAtStop> insideRoutes, long reference) {
+        snapshotReferenceSec = reference;
+        if (!sameRoutes(routes, insideRoutes)) {
+            routes = insideRoutes;
+            List<Long> ids = new ArrayList<>();
+            for (RouteAtStop r : routes) {
+                if (!colorIndex.containsKey(r.getRouteId())) {
+                    colorIndex.put(r.getRouteId(), colorIndex.size()); // a route keeps its colour while it stays around
+                }
+                ids.add(r.getRouteId());
+            }
+            highlight.retainOnly(ids);
+            buildChips();
+        }
+        shownVehicles = inside;
+        renderVehicles(inside);
+        refreshHighlight(false);
+        long nowSec = System.currentTimeMillis() / 1000;
+        String time = new SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(new Date());
+        long snapshotAgeSec = Math.max(0L, nowSec - reference);
+        String stale = snapshotAgeSec > 60L ? " · снимок " + AgeText.ago(snapshotAgeSec * 1000L) : "";
+        if (inside.isEmpty()) {
+            vehicleNote.setText("В радиусе " + radiusLabel(radiusMeters) + " транспорта сейчас нет · " + time + stale);
+            return;
+        }
+        VehiclePosition nearest = inside.get(0); // sorted by distance
+        long nearestM = Math.round(Haversine.distanceMeters(radiusCenter[0], radiusCenter[1],
+                nearest.getLat(), nearest.getLng()));
+        vehicleNote.setText("Транспорт в радиусе: " + inside.size() + " · ближайший " + routeName(nearest.getRouteId())
+                + " в " + nearestM + " м · обновлено " + time + stale);
+    }
+
+    private static boolean sameRoutes(List<RouteAtStop> a, List<RouteAtStop> b) {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (int i = 0; i < a.size(); i++) {
+            RouteAtStop x = a.get(i);
+            RouteAtStop y = b.get(i);
+            if (x.getRouteId() != y.getRouteId() || x.getTypeId() != y.getTypeId() || !x.getName().equals(y.getName())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Outlined pill "В радиусе"; filled while the radius search is shown, then it leads back to the stop. */
+    private void styleRadiusButton() {
+        final int blue = PALETTE[0];
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(24));
+        bg.setColor(radiusMode ? blue : Color.WHITE);
+        bg.setStroke(dp(2), blue);
+        radiusButton.setBackground(bg);
+        radiusButton.setText(radiusMode ? "К остановке" : "В радиусе");
+        radiusButton.setTextColor(radiusMode ? Color.WHITE : blue);
+        radiusButton.setAllCaps(false);
+        radiusButton.setTextSize(14f);
+        radiusButton.setMinHeight(0);
+        radiusButton.setMinimumHeight(0);
+        radiusButton.setPadding(dp(16), 0, dp(16), 0);
+        radiusButton.setTypeface(Typeface.DEFAULT_BOLD);
+        radiusButton.setStateListAnimator(null);
+        radiusButton.setBackgroundTintList(null);
+    }
+
     // ---------- manual stop selection ----------
 
     private void togglePickMode() {
@@ -1574,6 +2041,7 @@ public class NearbyStopFragment extends Fragment {
         if (allStops.isEmpty()) {
             return;
         }
+        leaveRadiusState();
         pickMode = true;
         stopVehiclePolling();
         pickHint.setVisibility(View.VISIBLE);
@@ -1615,6 +2083,7 @@ public class NearbyStopFragment extends Fragment {
     /** map.clear() removed these from the map: drop our references so nothing updates dead objects. */
     private void forgetMapObjects() {
         userMarker = null;
+        radiusCircle = null;
         polylines.clear();
         overviewPolylines.clear();
         arrows.clear();
@@ -1794,7 +2263,7 @@ public class NearbyStopFragment extends Fragment {
             mapPadTop = top;
             mapPadBottom = bottom;
             map.setPadding(0, top, 0, bottom);
-            if (cameraAuto && selectedStop != null && !pickMode) {
+            if (cameraAuto && (selectedStop != null || radiusMode) && !pickMode) {
                 fitCamera(highlight.getSelectedRouteId()); // the free part of the map changed: centre again
             }
         }
@@ -1923,7 +2392,9 @@ public class NearbyStopFragment extends Fragment {
         super.onResume();
         mapView.onResume();
         applyOriginalNavigation();
-        if (!routes.isEmpty() && !pickMode) {
+        if (radiusMode) {
+            startRadiusPolling();
+        } else if (!routes.isEmpty() && !pickMode) {
             startVehiclePolling();
         }
         if (recheckOnResume) {
@@ -1967,6 +2438,7 @@ public class NearbyStopFragment extends Fragment {
     public void onDestroyView() {
         generation++;
         vehiclePolling = false;
+        radiusPolling = false;
         handler.removeCallbacksAndMessages(null);
         stopLocationWatch();
         if (executor != null) {

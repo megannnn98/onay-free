@@ -31,6 +31,22 @@ public interface NearbyDataSource {
     /** How many routes of the last {@link #loadRoutesForStop} call could not be loaded. */
     int getFailedRouteCount();
 
+    /**
+     * Route ids of the given stops (Stop.Routes), each once, for the search around a point. Cached per stop.
+     * Call off the main thread. Throws only when a stop is not cached and the route services cannot be used
+     * (signed out); stops that fail individually are skipped and counted, see {@link #getFailedStopCount()}.
+     */
+    List<Long> loadRouteIdsForStops(Collection<Long> stopIds) throws Exception;
+
+    /** How many stops of the last {@link #loadRouteIdsForStops} call could not be loaded. */
+    int getFailedStopCount();
+
+    /**
+     * Loads name, type and directions of the routes that are not loaded yet, so that vehicles found around
+     * a point get their route numbers. Call off the main thread. Routes that fail are only logged.
+     */
+    void loadRouteInfos(Collection<Long> routeIds) throws Exception;
+
     /** A snapshot of the reported positions of vehicles on the given routes. Call off the main thread. */
     List<VehiclePosition> loadVehicles(Collection<Long> routeIds) throws Exception;
 

@@ -49,7 +49,14 @@ public final class RoutesAtStopSelector {
         return out;
     }
 
-    private static boolean isSupportedType(int typeId) {
+    /** Sorts in place in the order of the route chips: 12, 12A, 38, 79, 121, A5. */
+    public static void sortByName(List<RouteAtStop> routes) {
+        if (routes != null) {
+            Collections.sort(routes, NAME_ORDER);
+        }
+    }
+
+    static boolean isSupportedType(int typeId) {
         return typeId == RouteInfo.TYPE_BUS || typeId == RouteInfo.TYPE_TROLLEYBUS;
     }
 
