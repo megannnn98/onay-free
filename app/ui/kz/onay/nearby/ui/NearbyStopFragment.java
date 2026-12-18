@@ -221,6 +221,8 @@ public class NearbyStopFragment extends Fragment {
     private boolean radiusRequestInFlight;
     private int radiusRequestGeneration;
     private int radiusSearchId;
+    /** Route whose line is drawn in the radius search; its lines live in {@link #polylines}. */
+    private Long radiusLineRoute;
 
     private StopPoint selectedStop;
     private double selectedDistance = -1;
@@ -1069,6 +1071,9 @@ public class NearbyStopFragment extends Fragment {
 
     /** Applies the selection to chips, direction text, map lines and the camera. Does not rebuild geometry. */
     private void refreshHighlight(boolean moveCamera) {
+        if (radiusMode) {
+            syncRadiusRouteLine();
+        }
         boolean selected = highlight.hasSelection();
         // The overview contains deduplicated purple corridors. Full original route paths
         // are displayed only during selection, so the selected route stays continuous.
@@ -1532,6 +1537,11 @@ public class NearbyStopFragment extends Fragment {
                     Math.max(0L, snapshotReferenceSec - p.getTimestampSec())));
             vehicleInfo.setVisibility(View.VISIBLE);
             marker.setZIndex(9f);
+            if (radiusMode && !highlight.isSelected(p.getRouteId())) {
+                highlight.toggle(p.getRouteId()); // around the user no line is drawn until a route is chosen
+                refreshHighlight(false);
+                marker.setZIndex(9f);
+            }
             return true;
         }
         return false;
@@ -1677,6 +1687,7 @@ public class NearbyStopFragment extends Fragment {
             radiusCircle = null;
         }
         radiusRouteIds = Collections.emptyList();
+        removeRadiusRouteLine();
         clearVehicles();
         routes = Collections.emptyList();
         colorIndex.clear();
@@ -1935,6 +1946,70 @@ public class NearbyStopFragment extends Fragment {
         });
     }
 
+    /**
+     * Draws the line of the selected route, and only of it: around the user many routes meet and the city-wide
+     * lines of all of them would hide the map. Geometry comes with the route; a route not loaded yet is loaded
+     * first and drawn when it arrives, if it is still selected.
+     */
+    private void syncRadiusRouteLine() {
+        Long sel = highlight.getSelectedRouteId();
+        if (map == null || (sel == null ? radiusLineRoute == null : sel.equals(radiusLineRoute))) {
+            return;
+        }
+        removeRadiusRouteLine();
+        if (sel == null) {
+            return;
+        }
+        final long id = sel;
+        List<RouteLine> lines = data.getLines(id);
+        if (lines.isEmpty()) {
+            final int gen = generation;
+            final int search = radiusSearchId;
+            final NearbyDataSource src = data;
+            executor.execute(() -> {
+                try {
+                    src.loadRouteInfos(Collections.singletonList(id));
+                } catch (Exception e) {
+                    Log.w(TAG, "line of route " + id + " not loaded: " + e);
+                }
+                post(gen, () -> {
+                    if (radiusMode && search == radiusSearchId && highlight.isSelected(id)
+                            && radiusLineRoute == null && !data.getLines(id).isEmpty()) {
+                        refreshHighlight(false);
+                    }
+                });
+            });
+            return;
+        }
+        List<Polyline> pl = new ArrayList<>();
+        for (RouteLine line : lines) {
+            if (!line.isDrawable()) {
+                continue;
+            }
+            PolylineOptions po = new PolylineOptions().color(colorOf(id)).width(routeLineWidth()).geodesic(false)
+                    .zIndex(3f).visible(true);
+            for (int i = 0; i < line.size(); i++) {
+                po.add(new LatLng(line.getLat(i), line.getLng(i)));
+            }
+            pl.add(map.addPolyline(po));
+        }
+        polylines.put(id, pl);
+        radiusLineRoute = id;
+    }
+
+    private void removeRadiusRouteLine() {
+        if (radiusLineRoute == null) {
+            return;
+        }
+        List<Polyline> pl = polylines.remove(radiusLineRoute);
+        if (pl != null) {
+            for (Polyline p : pl) {
+                p.remove();
+            }
+        }
+        radiusLineRoute = null;
+    }
+
     /** Worker thread: route numbers for vehicles of routes not loaded yet, a few per poll. */
     private static void loadMissingRouteInfos(NearbyDataSource src, List<VehiclePosition> vehicles) {
         Set<Long> known = new HashSet<>();
@@ -2084,6 +2159,7 @@ public class NearbyStopFragment extends Fragment {
     private void forgetMapObjects() {
         userMarker = null;
         radiusCircle = null;
+        radiusLineRoute = null;
         polylines.clear();
         overviewPolylines.clear();
         arrows.clear();
